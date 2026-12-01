@@ -51,19 +51,54 @@ export function createProxyAddressTracker() {
 
 /**
  * Configuration via Meteor.settings:
- *   { "packages": { "ddp-server": { "transport": "uws", "uws": { "port": 5001, "host": "127.0.0.1", "payloadLength": 48, "timeout": 45 } } } }
+ *   { "packages": { "ddp-server": { "transport": "uws", "uws": { "port": 5001, "host": "127.0.0.1", "payloadLength": 48, "headerSize": 16, "timeout": 45 } } } }
+ *
+ * `headerSize` is in KiB, matching `payloadLength`. It controls the
+ * maximum combined size of the HTTP request line and headers during the
+ * WebSocket handshake (distinct from `payloadLength`, which limits each
+ * DDP message once the connection is already open).
  */
 export function createUwsTransport() {
   return {
     name: 'uws',
     setup(httpServer, pathPrefix, options) {
       const emitter = new EventEmitter();
-      const uws = Npm.require('uWebSockets.js');
 
       const settings = Meteor.settings?.packages?.['ddp-server']?.uws || {};
       const uwsPort = Number(settings.port) || 5001;
       const uwsPayloadLength = Number(settings.payloadLength) || 48;
       const uwsSocketTimeout = Number(settings.timeout) || 45;
+
+      // uWebSockets.js has no JS-level option for the handshake's header
+      // size limit. The native uWS core reads it once, from the
+      // UWS_HTTP_MAX_HEADERS_SIZE environment variable, the moment its
+      // native addon is first loaded in this process (uNetworking/
+      // uWebSockets's HttpParser.h: `MAX_FALLBACK_SIZE`). That means this
+      // env var MUST be set before the first `Npm.require('uWebSockets.js')`
+      // anywhere in the process — setting it later, or setting
+      // Meteor.settings after the addon has loaded, has no effect, because
+      // the native static initializer already read whatever value existed
+      // at that moment.
+      //
+      // uWS's compiled-in default is 4KiB (4096 bytes), well below what
+      // Meteor's previous (pre-uWS) transport allowed (16KiB), which is why
+      // a normal-sized session cookie or auth header can silently 431 and
+      // disconnect after upgrading. We restore that 16KiB default here,
+      // while still letting an operator override it via Meteor.settings.
+      const uwsHeaderSizeKiB = Number(settings.headerSize) || 16;
+      if (process.env.UWS_HTTP_MAX_HEADERS_SIZE === undefined) {
+        process.env.UWS_HTTP_MAX_HEADERS_SIZE = String(uwsHeaderSizeKiB * 1024);
+      } else if (settings.headerSize !== undefined) {
+        Meteor._debug(
+          'ddp-server: Meteor.settings.packages["ddp-server"].uws.headerSize ' +
+          'was ignored because UWS_HTTP_MAX_HEADERS_SIZE was already set in ' +
+          'the environment before Meteor started. Remove the environment ' +
+          'variable if you want this setting to take effect, or adjust the ' +
+          'environment variable directly instead.'
+        );
+      }
+
+      const uws = Npm.require('uWebSockets.js');
       const uwsHost = settings.host || '127.0.0.1';
       const uwsProxyHost = uwsHost === '0.0.0.0'
         ? '127.0.0.1'
