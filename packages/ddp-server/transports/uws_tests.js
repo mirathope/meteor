@@ -2,6 +2,7 @@ import {
   createProxyAddressTracker,
   decodeUwsAddress,
   resolveUwsHeaderSizeEnv,
+  isHeaderTooLargeResponse,
 } from './uws.js';
 
 const uws = Npm.require('uWebSockets.js');
@@ -237,6 +238,51 @@ Tinytest.add(
       typeof result.warning === 'string' && result.warning.length > 0,
       'a warning must be returned so the operator knows their ' +
       'Meteor.settings.packages["ddp-server"].uws.headerSize was ignored'
+    );
+  }
+);
+
+Tinytest.add(
+  'ddp-server/uws - isHeaderTooLargeResponse recognizes a 431 status line',
+  function (test) {
+    test.isTrue(
+      isHeaderTooLargeResponse(
+        Buffer.from('HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n')
+      ),
+      'a response starting with the 431 status line must be recognized'
+    );
+  }
+);
+
+Tinytest.add(
+  'ddp-server/uws - isHeaderTooLargeResponse ignores a normal response',
+  function (test) {
+    test.isFalse(
+      isHeaderTooLargeResponse(
+        Buffer.from('HTTP/1.1 101 Switching Protocols\r\n\r\n')
+      ),
+      'a successful upgrade response must not be flagged as a 431'
+    );
+    test.isFalse(
+      isHeaderTooLargeResponse(Buffer.from('HTTP/1.1 200 OK\r\n\r\nOK')),
+      'a plain 200 response must not be flagged as a 431'
+    );
+  }
+);
+
+Tinytest.add(
+  'ddp-server/uws - isHeaderTooLargeResponse does not crash on a short chunk',
+  function (test) {
+    // A real uws 431 response is one write, but nothing guarantees a chunk
+    // this short can't arrive split across TCP segments in principle, so
+    // this must degrade to "not recognized" rather than throwing.
+    test.isFalse(
+      isHeaderTooLargeResponse(Buffer.from('HTTP/1')),
+      'a truncated chunk must not be mistaken for a 431 or throw'
+    );
+    test.isFalse(
+      isHeaderTooLargeResponse(Buffer.alloc(0)),
+      'an empty chunk must not be mistaken for a 431 or throw'
     );
   }
 );

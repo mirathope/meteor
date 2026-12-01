@@ -278,12 +278,29 @@ export function createUwsTransport() {
         pathPrefix,
         uwsProxyHost,
         uwsPort,
-        proxyAddresses
+        proxyAddresses,
+        emitter
       );
 
       return emitter;
     }
   };
+}
+
+// uWS's native layer rejects a handshake whose headers exceed the
+// UWS_HTTP_MAX_HEADERS_SIZE limit with a plain "HTTP/1.1 431 ..." response,
+// written directly to the socket before any JS callback runs — the proxy
+// below otherwise just pipes these bytes through unexamined, which is
+// exactly why Meteor currently has no visibility into this rejection at
+// all. This only needs to look at the very start of the first response
+// chunk: a 431 is the first thing uWS ever writes to a brand-new
+// connection, so nothing else can precede it.
+//
+// Exported as its own pure function (a Buffer/string in, a boolean out) so
+// it can be unit tested directly against fixture bytes, without needing a
+// real uws server or socket.
+export function isHeaderTooLargeResponse(chunk) {
+  return chunk.toString('latin1', 0, 32).startsWith('HTTP/1.1 431');
 }
 
 /**
@@ -295,7 +312,8 @@ function proxyWebsocketToUws(
   pathPrefix,
   uwsHost,
   uwsPort,
-  proxyAddresses
+  proxyAddresses,
+  emitter
 ) {
   const oldUpgradeListeners = httpServer.listeners('upgrade').slice(0);
   httpServer.removeAllListeners('upgrade');
@@ -324,6 +342,27 @@ function proxyWebsocketToUws(
 
         uwsSocket.write(httpRequest);
         if (head && head.length) uwsSocket.write(head);
+
+        // Look at only the first chunk uWS sends back, then get out of
+        // the way — .pipe() below still forwards every byte (including
+        // this first chunk) to the client untouched either way.
+        uwsSocket.once('data', function (chunk) {
+          if (isHeaderTooLargeResponse(chunk)) {
+            Meteor._debug(
+              'ddp-server: a WebSocket handshake from ' +
+              (rawSocket.remoteAddress || 'an unknown address') +
+              ' was rejected with HTTP 431 (request header fields too ' +
+              'large). Its headers exceeded ' +
+              'Meteor.settings.packages["ddp-server"].uws.headerSize ' +
+              '(or the default, 16KiB). If this is a legitimate client ' +
+              '(e.g. one sending a large auth header or many cookies), ' +
+              'raise that setting.'
+            );
+            emitter.emit('headerSizeRejected', {
+              remoteAddress: rawSocket.remoteAddress,
+            });
+          }
+        });
 
         rawSocket.pipe(uwsSocket);
         uwsSocket.pipe(rawSocket);
