@@ -1,6 +1,7 @@
 import {
   createProxyAddressTracker,
   decodeUwsAddress,
+  resolveUwsHeaderSizeEnv,
 } from './uws.js';
 
 const uws = Npm.require('uWebSockets.js');
@@ -155,6 +156,7 @@ Tinytest.add(
       test.equal(seen.host, '127.0.0.99', 'uws.host must round-trip through Meteor.settings');
       test.equal(seen.payloadLength, 99, 'uws.payloadLength must round-trip');
       test.equal(seen.timeout, 99, 'uws.timeout must round-trip');
+      test.equal(seen.headerSize, undefined, 'headerSize was not set on this fixture');
 
       // And critically: the OLD read path must NOT see them — verifying
       // that populating Meteor.settings does not accidentally also
@@ -176,6 +178,66 @@ Tinytest.add(
     } finally {
       Meteor.settings = savedSettings;
     }
+  }
+);
+
+// resolveUwsHeaderSizeEnv is a pure function (no Npm.require, no process.env
+// mutation, no server startup) specifically so these can run as plain
+// in-process unit tests. It cannot by itself prove that uWebSockets.js's
+// native layer actually honors the resulting value — that depends on an
+// env var a native static initializer reads exactly once, the first time
+// the addon is loaded in a process, which this test file has already done
+// at the top of this module (see the `Npm.require('uWebSockets.js')`
+// above). Proving the *native* behavior changes needs a separate child
+// process started with the env var pre-set; this only proves the JS-side
+// decision logic that feeds that env var is correct.
+Tinytest.add(
+  'ddp-server/uws - resolveUwsHeaderSizeEnv defaults to 16KiB when unset',
+  function (test) {
+    const result = resolveUwsHeaderSizeEnv({}, undefined);
+    test.equal(result.value, String(16 * 1024), 'default must be 16KiB in bytes');
+    test.equal(result.warning, null, 'no warning expected when nothing is already set');
+  }
+);
+
+Tinytest.add(
+  'ddp-server/uws - resolveUwsHeaderSizeEnv honors a configured headerSize when unset',
+  function (test) {
+    const result = resolveUwsHeaderSizeEnv({ headerSize: 32 }, undefined);
+    test.equal(result.value, String(32 * 1024), 'configured headerSize (KiB) must convert to bytes');
+    test.equal(result.warning, null, 'no warning expected when nothing is already set');
+  }
+);
+
+Tinytest.add(
+  'ddp-server/uws - resolveUwsHeaderSizeEnv keeps an externally-set env var untouched',
+  function (test) {
+    const result = resolveUwsHeaderSizeEnv({}, '8192');
+    test.equal(
+      result.value,
+      '8192',
+      'an externally-set UWS_HTTP_MAX_HEADERS_SIZE must be left as-is when ' +
+      'Meteor.settings does not also specify headerSize'
+    );
+    test.equal(result.warning, null, 'no warning expected without a conflicting setting');
+  }
+);
+
+Tinytest.add(
+  'ddp-server/uws - resolveUwsHeaderSizeEnv warns when a setting is ignored',
+  function (test) {
+    const result = resolveUwsHeaderSizeEnv({ headerSize: 32 }, '8192');
+    test.equal(
+      result.value,
+      '8192',
+      'the already-set environment variable must win over Meteor.settings, ' +
+      'since the native addon may already have read it'
+    );
+    test.isTrue(
+      typeof result.warning === 'string' && result.warning.length > 0,
+      'a warning must be returned so the operator knows their ' +
+      'Meteor.settings.packages["ddp-server"].uws.headerSize was ignored'
+    );
   }
 );
 
